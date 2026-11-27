@@ -1,0 +1,20 @@
+{
+  "name": "Shape Train",
+  "genre": "kids",
+  "dim": "2D",
+  "mode": "Co-op",
+  "players": "1–4",
+  "hook": "Drag each wooden shape into its wagon. Toot toot!",
+  "how": "A little steam train stops with a shape-hole in every wagon; your child drags the matching wooden shapes in, and when every wagon is full the train toots and chugs off and the next one rolls in. No reading needed, nothing to lose, and a drawn hand shows what to do.",
+  "controls": "Drag with one finger (several fingers work at once); the mouse works too",
+  "uses": [
+    ["Bots", "Animal buddies carry a shape now and then, and leave the last wagon for your child."],
+    ["Live sync", "You see each other's fingers as animal buddies, and every shape that goes in, at once."],
+    ["Host-run rounds", "One player's browser runs the train and checks every drop; if it leaves, the next takes over."]
+  ],
+  "ideas": [
+    "Make it a fire truck with ladders instead of a train",
+    "Add a purple wagon, my child's favourite colour",
+    "Count the wagons out loud when the train leaves"
+  ]
+}

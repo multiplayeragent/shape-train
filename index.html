@@ -1,0 +1,952 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Shape Train</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #cdeeff; -webkit-tap-highlight-color: transparent; }
+  body { font: 13px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #24402f; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
+  #net { position: fixed; left: max(10px, env(safe-area-inset-left)); bottom: max(6px, env(safe-area-inset-bottom)); font-size: 11px; opacity: .45; pointer-events: none; white-space: nowrap; }
+  #mute { position: fixed; top: max(10px, env(safe-area-inset-top)); right: max(10px, env(safe-area-inset-right)); width: 52px; height: 52px; padding: 0; border-radius: 50%;
+          border: 3px solid #ffffffd0; background: #ffffff80; font-size: 24px; line-height: 1; cursor: pointer; touch-action: none; }
+  #safe { position: fixed; visibility: hidden; pointer-events: none; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+</style>
+<script src="https://cdn.multiplayeragent.com/sdk/mp.global.js"></script>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="net">Connecting…</div>
+<button id="mute" aria-label="Sound on or off">🔊</button>
+<div id="safe"></div>
+<script>
+/* ═══ SHAPE TRAIN · a Multiplayer Agent starter ═══════════════════════════════════════
+ * For little kids (2 to 5). A steam train rolls in; drag each wooden shape into the wagon
+ * with the same hole. Co-op, 1–4 players; animal buddies help slowly. No reading, no losing.
+ *
+ * WHERE THINGS ARE (search for the "── " headers):
+ *   CONFIG ........ every number worth tuning: shapes, wagons, timings, buddies, sizes, sound
+ *   CONNECTION .... MP_CONNECT, joining, the offline room, who is host
+ *   TRAINS ........ builds a train from its seed: wagons, hole colours, the loose shapes
+ *   LAYOUT ........ fits the scene to any screen; anchors let screens of different shapes agree
+ *   STATION (HOST)  grabs, drops, filling wagons, the party, the next train
+ *   BUDDIES (HOST)  animal helpers that carry a shape to its wagon every few seconds
+ *   ME ............ my fingers: grab, drag, drop (shown at once, then confirmed by the host)
+ *   VIEW .......... what this screen shows: train motion, shape glides, other fingers, buddies
+ *   SOUND ......... soft synthesized notes (one pentatonic scale) and spoken shape names
+ *   DRAW .......... sky, station, track, the train, shapes with faces, buddies, party, hint hand
+ *   INPUT ......... pointer events, every finger on its own
+ *
+ * HOW THE MULTIPLAYER WORKS (a relay room: no server code):
+ *   - Each player writes its OWN entity: `f` (one JSON field: the train id, where my finger is,
+ *     and every shape I am dragging and where) up to 12 times a second, `hb` (heartbeat) once a
+ *     second, and `a` (which animal buddy I am: picked like a colour, the first one free).
+ *   - The HOST is the lowest sessionId among live players (heartbeat seen in the last 3s),
+ *     worked out every frame. Only the host writes the shared fields `train` (id, version v,
+ *     seed, wagons, loose shapes, which wagons are filled and by whom, who holds each shape,
+ *     phase) and `buddies` (the animal helpers). A new host adopts both from state: filled
+ *     wagons stay filled, held shapes go back to rest.
+ *   - Everyone else sends intents: "grab" {t, i} and "drop" {t, i, k} (t = train id, i = shape,
+ *     k = wagon or -1). The host checks them (right train, sender holds it, shape matches,
+ *     wagon empty) and applies its own directly. Your own grab and drop show at once; if the
+ *     host disagrees (someone else got it first) the shape glides back softly.
+ *   - Positions on the wire are "anchor + offset": the nearest wagon hole or shape spot plus an
+ *     offset in wagon widths, so a phone in portrait and a laptop in landscape agree.
+ *   - ?attract plays offline with buddies only (the preview video is recorded from it).
+ *   - Nothing about the child is kept or sent: no names (the saved mpa-name is never read),
+ *     no chat, no scores, no saves.
+ */
+
+// ── CONFIG ──────────────────────────────────────────────────────────────────────────
+const CONFIG = {
+  shapes: ["circle", "square", "triangle", "star", "heart", "diamond", "oval", "hexagon", "crescent"], // shapes a train can ask for (also the spoken words)
+  wagons: [3, 3, 4, 4, 5, 4],   // wagons per train, by train number (repeats): rises gently, comes back down
+  extras: [1, 2],         // loose shapes that fit no wagon this time (min, max)
+  colourChance: 0.4,      // chance a train paints each wagon and its shape the same colour (a helper cue)
+  arriveMs: 2600,         // the train chugging in
+  partyMs: 4200,          // the celebration: toot, smoke rings, confetti, chug away
+  tootMs: 1100,           // of the party, how long the train stands tooting before it leaves
+  wrongHint: 2,           // wrong tries with a shape before its wagon glows and bounces
+  idleHintMs: 6000,       // no touch for this long: the hand shows the drag again
+  holdStaleMs: 8000,      // a held shape that hasn't moved for this long goes back to rest
+  buddiesAlone: 2,        // animal buddies with one person in the room
+  buddiesMany: 1,         // ... with two or more people (0 = none)
+  buddiesAttract: 3,      // ... in the preview
+  buddyThinkMs: [2000, 4000], // a buddy's pause between shapes (min, max); longer while a person is busy
+  buddyWaitMs: 5000,      // a buddy leaves a shape alone for this long after a person touched it
+  buddySpeed: 2.2,        // how fast a buddy moves, wagon widths per second
+  buddyOops: 0.15,        // chance a buddy first tries a wrong wagon (it wobbles, then finds the right one)
+  lastAloneMs: 30000,     // the last wagon is left for people unless nobody touched anything this long
+  pickPx: 22,             // extra px around a shape (beyond 1.4x its size) that still picks it up
+  dropRadius: 1.0,        // wagon widths around a hole that still count as dropping into it
+  speak: true,            // say shape names out loud (when the browser can and sound is on)
+  volume: 0.22,           // master volume (at most 0.25)
+  maxUnit: 150,           // px: the widest a wagon gets on a big screen
+};
+const BUDDIES = [ // players and helpers are animal buddies (picked like a colour: the first one nobody uses)
+  { name: "Red Fox", animal: "fox", color: "#ff7b54" },
+  { name: "Blue Bunny", animal: "bunny", color: "#6fb2ff" },
+  { name: "Yellow Duck", animal: "duck", color: "#ffd43b" },
+  { name: "Green Frog", animal: "frog", color: "#6fd473" },
+  { name: "Purple Cat", animal: "cat", color: "#b896ff" },
+  { name: "Pink Pig", animal: "pig", color: "#ffa3cb" },
+  { name: "Brown Bear", animal: "bear", color: "#c99366" },
+  { name: "Teal Mouse", animal: "mouse", color: "#45cdc3" },
+];
+const PAINT = ["#ff6b6b", "#4dabf7", "#ffd43b", "#5ccf6e", "#b197fc", "#ffa94d", "#f783ac", "#2fc5b5"]; // painted trains: wagon + its shape
+const WAGON_COLOURS = ["#ff8f8f", "#7cc4fd", "#ffe36e", "#93e8a1", "#d3c2ff", "#ffc483", "#fcabc8", "#6fe5c2"]; // plain trains (shapes are wood)
+const WOOD = "#efbf83";
+const ATTRACT = new URLSearchParams(location.search).has("attract");
+if (ATTRACT) Object.assign(CONFIG, { wagons: [4, 5], extras: [2, 2], arriveMs: 1500, partyMs: 3800, tootMs: 900, buddyThinkMs: [150, 400], buddyWaitMs: 0, buddySpeed: 3.8, buddyOops: 0.25 }); // the preview: busy, quick rounds
+
+// ── CONNECTION ──────────────────────────────────────────────────────────────────────
+// The builder fills these in for this game. Downloaded from GitHub? Put your own pk_ key here.
+const MP_CONNECT = {
+  key: 'pk_REPLACE_ME',
+  room: 'shape-train',
+  endpoint: 'wss://live.multiplayeragent.com',
+  apiUrl: 'https://api.multiplayeragent.com',
+};
+
+/** Same shape as the SDK client, kept in this tab: offline play and ?attract. */
+function localRoom() {
+  const id = "local", state = { entities: { players: { [id]: {} } }, shared: {} }, subs = [];
+  let queued = false;
+  const emit = () => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; subs.forEach((f) => f(state)); }); } };
+  const put = (o, k, v) => { if (typeof k === "object") Object.assign(o, k); else o[k] = v; emit(); };
+  return {
+    sessionId: id, state, offline: true,
+    me: { set: (k, v) => put(state.entities.players[id], k, v) },
+    setShared: (k, v) => put(state.shared, k, v),
+    onState: (f) => { subs.push(f); f(state); }, onJoin() {}, onLeave() {}, on() {}, send() {},
+    onDisconnect() {}, onReconnect() {}, leave: async () => {},
+  };
+}
+async function connect() {
+  if (ATTRACT || typeof MP === "undefined") return localRoom();
+  try {
+    const mp = await Promise.race([MP.join({ ...MP_CONNECT }), new Promise((_, no) => setTimeout(() => no(new Error("timed out")), 10000))]);
+    window.mp = mp; // the builder calls window.mp.leave() when the page closes
+    return mp;
+  } catch (e) {
+    console.warn("Playing offline:", e && e.message);
+    return localRoom();
+  }
+}
+const parse = (v, fb) => { if (typeof v !== "string") return fb; try { return JSON.parse(v); } catch { return fb; } };
+const memo = new Map();
+/** A shared JSON field, parsed once per change (read-only: never mutate what this returns). */
+function shared(key, fallback) {
+  const raw = S.shared[key], m = memo.get(key);
+  if (m && m.raw === raw) return m.v;
+  const v = parse(raw, fallback); memo.set(key, { raw, v }); return v;
+}
+let net = null, S = { entities: { players: {} }, shared: {} }, dropped = false;
+const seenHb = new Map(); // sessionId -> { hb, at } on OUR clock
+/** Players whose heartbeat moved in the last 3s (plus us), sorted by sessionId. */
+function livePlayers() {
+  const now = performance.now(), out = [];
+  for (const [id, p] of Object.entries(S.entities.players || {})) {
+    const s = seenHb.get(id);
+    if (!s || s.hb !== p.hb) seenHb.set(id, { hb: p.hb, at: now });
+    if (id === net.sessionId || now - seenHb.get(id).at < 3000) out.push(id);
+  }
+  return out.sort();
+}
+let wakeHold = 0, lastFrameAt = 0; // a tab whose frames stopped (frozen, or in the background) doesn't act as host, nor for 700ms after it wakes (see frame())
+const isHost = () => livePlayers()[0] === net.sessionId && performance.now() >= wakeHold && !(lastFrameAt && performance.now() - lastFrameAt > 1000);
+
+// ── TRAINS ──────────────────────────────────────────────────────────────────────────
+function mulberry32(a) { return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function shuffle(list, R) { const a = list.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(R() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+/** A new train from its seed. w[k] = wagon k's shape, wc[k] = its colour, s[i] = [shape, paint or -1] for each loose shape (in spot order). */
+function makeTrain(id, seed) {
+  const R = mulberry32(seed), n = CONFIG.wagons[(id - 1) % CONFIG.wagons.length];
+  const kinds = shuffle(CONFIG.shapes.map((_, k) => k), R), cols = shuffle(PAINT.map((_, k) => k), R);
+  const extra = Math.min(kinds.length - n, CONFIG.extras[0] + Math.floor(R() * (CONFIG.extras[1] - CONFIG.extras[0] + 1)));
+  const painted = R() < CONFIG.colourChance ? 1 : 0, w = kinds.slice(0, n), wc = cols.slice(0, n);
+  const loose = [...w.map((kind, k) => [kind, painted ? wc[k] : -1]), ...kinds.slice(n, n + extra).map((kind, j) => [kind, painted ? cols[(n + j) % cols.length] : -1])];
+  const s = shuffle(loose, R);
+  return { id, v: 0, seed, p: painted, w, wc, s, f: w.map(() => 0), by: w.map(() => ""), h: s.map(() => ""), ph: "play", pt: 0 };
+}
+const validTrain = (t) => !!t && Number.isInteger(t.id) && [t.w, t.wc, t.s, t.f, t.by, t.h].every(Array.isArray) && t.h.length === t.s.length && t.f.length === t.w.length;
+const wagonFor = (t, i) => (t.s[i] ? t.w.indexOf(t.s[i][0]) : -1); // the wagon shape i fits (-1: an extra)
+const placedIn = (t, i) => { const k = wagonFor(t, i); return k >= 0 && t.f[k] ? k : -1; };
+const shapeColour = (t, i) => (t.s[i] && t.s[i][1] >= 0 ? PAINT[t.s[i][1]] : WOOD);
+const wagonColour = (t, k) => (t.p ? PAINT : WAGON_COLOURS)[t.wc[k] % PAINT.length];
+const isBotId = (id) => typeof id === "string" && id.startsWith("~b");
+
+// ── LAYOUT ──────────────────────────────────────────────────────────────────────────
+const cv = document.getElementById("game"), ctx = cv.getContext("2d");
+const $ = (id) => document.getElementById(id);
+let W = 0, H = 0, DPR = 1, SAFE = { t: 0, r: 0, b: 0, l: 0 }, LAY = null;
+function fit() {
+  DPR = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  const cs = getComputedStyle($("safe")); SAFE = { t: parseFloat(cs.paddingTop) || 0, r: parseFloat(cs.paddingRight) || 0, b: parseFloat(cs.paddingBottom) || 0, l: parseFloat(cs.paddingLeft) || 0 };
+}
+addEventListener("resize", fit); addEventListener("orientationchange", fit); fit();
+const ENGINE_U = 0.96; // the engine's length, in wagon widths (u)
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+/** Where everything goes on this screen for this train: u (one wagon's width), the track, holes, shape spots. */
+function layout(t) {
+  const n = t ? t.w.length : 4, m = t ? t.s.length : 5, key = `${W}x${H}:${SAFE.t},${SAFE.r},${SAFE.b},${SAFE.l}:${t ? t.id + ":" + t.seed : "-"}`;
+  if (LAY && LAY.key === key) return LAY;
+  const side = 4 + Math.max(SAFE.l, SAFE.r), top = 8 + SAFE.t, bottom = (ATTRACT ? 8 : 28) + SAFE.b; // nothing important in the bottom 24px
+  const u = Math.max(30, Math.min((W - side * 2) / (n + ENGINE_U), (H - top - bottom) / 3.15, CONFIG.maxUnit));
+  const trackY = Math.max(top + 1.8 * u, Math.min(H - bottom - 1.3 * u, H * (H > W ? 0.43 : 0.5)));
+  const x0 = (W - (n + ENGINE_U) * u) / 2, holes = [];
+  for (let k = 0; k < n; k++) holes.push({ x: x0 + (k + 0.5) * u, y: trackY - 0.64 * u });
+  // the grass below: one to three rows of spots, whichever makes the shapes biggest
+  const gx0 = side + 4, gx1 = W - side - 4, gy0 = trackY + 0.42 * u, gy1 = H - bottom;
+  let g = null;
+  for (let rows = 1; rows <= 3; rows++) { const cols = Math.ceil(m / rows), cw = (gx1 - gx0) / cols, ch = (gy1 - gy0) / rows, d = Math.min(cw, ch) * 0.76; if (!g || d > g.d) g = { cols, cw, ch, d }; }
+  const rs = Math.max(26, Math.min(g.d / 2, 1.1 * u, 80)), R = mulberry32(((t ? t.seed : 7) ^ 0x5eed) >>> 0), rest = [];
+  for (let i = 0; i < m; i++) { // resting spots come from the seed, so every screen agrees which shape sits where
+    const row = Math.floor(i / g.cols), inRow = Math.min(g.cols, m - row * g.cols), col = i % g.cols;
+    rest.push({ x: (gx0 + gx1) / 2 + (col - (inRow - 1) / 2) * g.cw + (R() - 0.5) * g.cw * 0.16, y: gy0 + (row + 0.5) * g.ch + (R() - 0.5) * g.ch * 0.14, rot: (R() - 0.5) * 0.3 });
+  }
+  LAY = { key, u, n, m, side, top, bottom, trackY, x0, holes, rh: 0.3 * u, rest, rs, anchors: [...holes, ...rest], engineX: x0 + n * u };
+  return LAY;
+}
+/** A screen point as [anchor, dx, dy]: the nearest hole or spot, plus an offset in wagon widths. */
+function encode(L, x, y) {
+  let best = 0, bd = Infinity;
+  L.anchors.forEach((a, j) => { const d = (a.x - x) ** 2 + (a.y - y) ** 2; if (d < bd) { bd = d; best = j; } });
+  const a = L.anchors[best];
+  return [best, Math.round(((x - a.x) / L.u) * 100) / 100, Math.round(((y - a.y) / L.u) * 100) / 100];
+}
+function decode(L, e) {
+  const a = Array.isArray(e) && L.anchors[e[0]];
+  if (!a) return null;
+  return { x: clamp(a.x + (+e[1] || 0) * L.u, 0, W), y: clamp(a.y + (+e[2] || 0) * L.u, 0, H) };
+}
+
+// ── STATION (HOST) ──────────────────────────────────────────────────────────────────
+const host = { t: null, wasHost: false, dirty: false, lastWrite: 0, bots: new Map(), botsJson: "", lastBots: 0, lastCheck: 0, touched: [], holdSeen: new Map(), fSeen: new Map(), humanAt: 0 };
+/** The train as everyone sees it: the host's own working copy, else the shared field. */
+function train() {
+  if (isHost() && host.wasHost && host.t) return host.t;
+  const t = shared("train", null);
+  return validTrain(t) ? t : null;
+}
+function writeTrain(now) {
+  const sv = shared("train", null);
+  host.t.v = Math.max(sv && sv.v > 0 ? sv.v : 0, host.t.v || 0) + 1; // `v` only goes up, never below the shared one
+  net.setShared("train", JSON.stringify(host.t));
+  host.dirty = false; host.lastWrite = now;
+}
+function newTrain(id, now) {
+  const v = host.t ? host.t.v : 0;
+  host.t = makeTrain(id, Math.floor(Math.random() * 2 ** 31)); host.t.v = v;
+  host.touched = host.t.s.map(() => -1e9); host.humanAt = now; host.holdSeen.clear();
+  for (const b of host.bots.values()) { b.hold = -1; b.goal = null; b.readyAt = now + CONFIG.arriveMs + rnd(...CONFIG.buddyThinkMs) * 0.5; }
+  writeTrain(now);
+}
+/** Become host: take the train and the buddies exactly as state has them. Filled wagons stay filled; held shapes go back to rest. */
+function adopt(now) {
+  host.wasHost = true;
+  const t = shared("train", null);
+  host.t = validTrain(t) ? JSON.parse(JSON.stringify(t)) : null;
+  host.bots.clear(); host.holdSeen.clear();
+  if (!host.t) return;
+  if (host.t.h.some(Boolean)) { host.t.h = host.t.s.map(() => ""); host.dirty = true; }
+  if (host.t.ph === "party" && !(Math.abs(host.t.pt - Date.now()) < 60000)) host.t.pt = Date.now(); // a clock far off: party from now
+  host.touched = host.t.s.map(() => -1e9); host.humanAt = now;
+  const L = layout(host.t);
+  for (const b of shared("buddies", [])) { const q = decode(L, [b.k, b.x, b.y]) || { x: W / 2, y: L.trackY - L.u }; host.bots.set(b.i, makeBot(b.i, b.a, q.x, q.y, now)); }
+}
+const holderLive = (id) => (isBotId(id) ? host.bots.has(id) : livePlayers().includes(id));
+/** A "grab" intent {t, i}: shape i becomes yours unless it's in a wagon or another person holds it (a person may take one from a buddy). */
+function applyGrab(from, m) {
+  const t = host.t; if (!t || t.ph !== "play" || !m || m.t !== t.id) return false; // a grab for another train: ignored
+  const i = m.i; if (!Number.isInteger(i) || !t.s[i] || placedIn(t, i) >= 0) return false;
+  const who = t.h[i];
+  if (who && who !== from && holderLive(who) && !(isBotId(who) && !isBotId(from))) return false;
+  t.h[i] = from; host.dirty = true; host.holdSeen.delete(i);
+  if (!isBotId(from)) host.touched[i] = host.humanAt = performance.now();
+  return true;
+}
+/** A "drop" intent {t, i, k}: let go of shape i over wagon k (-1: the grass). It goes in when the shape matches and the wagon is empty. */
+function applyDrop(from, m) {
+  const t = host.t; if (!t || !m || m.t !== t.id) return false; // a drop for an earlier train: ignored
+  const i = m.i; if (!Number.isInteger(i) || !t.s[i] || t.h[i] !== from) return false; // only the holder can drop it
+  t.h[i] = ""; host.dirty = true;
+  if (!isBotId(from)) host.touched[i] = host.humanAt = performance.now();
+  const k = m.k;
+  if (t.ph === "play" && Number.isInteger(k) && t.w[k] === t.s[i][0] && !t.f[k]) { t.f[k] = 1; t.by[k] = from; return true; }
+  return false;
+}
+/** The shapes a player is dragging right now, as [i, anchor, dx, dy] (mine from my fingers, others' from their `f`). */
+function dragsOf(id, t) {
+  if (id === net.sessionId) { const L = layout(t); return [...pointers.values()].filter((p) => p.drag >= 0).map((p) => [p.drag, ...encode(L, p.x + p.ox, p.y + p.oy)]); }
+  const f = playerF(id); return f && f.t === t.id && Array.isArray(f.d) ? f.d : [];
+}
+function release(i) { host.t.h[i] = ""; host.holdSeen.delete(i); host.dirty = true; }
+/** A held shape goes back when its holder's heartbeat stops, or it hasn't moved for CONFIG.holdStaleMs. */
+function releaseStale(now) {
+  const t = host.t, live = new Set(livePlayers());
+  for (const id of live) { const raw = S.entities.players[id]?.f; if (id !== net.sessionId && host.fSeen.get(id) !== raw) { if (host.fSeen.has(id)) host.humanAt = now; host.fSeen.set(id, raw); } }
+  t.h.forEach((who, i) => {
+    if (!who) return;
+    if (isBotId(who)) { if (!host.bots.has(who)) release(i); return; }
+    if (!live.has(who)) { release(i); return; }
+    const e = dragsOf(who, t).find((d) => d[0] === i), key = e ? e.join() : "-", seen = host.holdSeen.get(i);
+    if (!seen || seen.who !== who || seen.key !== key) host.holdSeen.set(i, { who, key, at: now });
+    else if (now - seen.at > CONFIG.holdStaleMs) release(i);
+  });
+}
+function hostTick(dt, now) {
+  if (!host.wasHost) adopt(now);
+  if (!host.t) newTrain(1, now);
+  const t = host.t;
+  if (t.ph === "play" && t.f.every(Boolean)) { t.ph = "party"; t.pt = Date.now(); host.dirty = true; }
+  if (t.ph === "party" && Date.now() > t.pt + CONFIG.partyMs) { newTrain(t.id + 1, now); return; }
+  if (now - host.lastCheck > 250) { host.lastCheck = now; releaseStale(now); syncBots(now); }
+  for (const b of host.bots.values()) botTick(b, dt, now);
+  if (host.dirty && now - host.lastWrite > 100) writeTrain(now); // at most 10 writes a second
+  if (now - host.lastBots > 80) publishBots(now);
+}
+
+// ── BUDDIES (HOST) ──────────────────────────────────────────────────────────────────
+// A buddy waits, picks a free shape nobody is working on, glides to it, grabs it, carries it
+// (sometimes past a wrong wagon first, with a wobble) and drops it in. It never takes the
+// last wagon while people are playing, unless nobody has touched anything for a long while.
+const rnd = (a, b) => a + Math.random() * (b - a);
+function makeBot(id, a, x, y, now) { return { id, a, x, y, hold: -1, goal: null, readyAt: now + rnd(...CONFIG.buddyThinkMs) }; }
+const humansHere = () => livePlayers().length - (ATTRACT ? 1 : 0);
+function takenBuddies() {
+  const out = new Set(livePlayers().filter((id) => id !== net.sessionId).map((id) => Number(S.entities.players[id]?.a)));
+  for (const b of botList()) out.add(b.a);
+  return out;
+}
+function syncBots(now) {
+  const humans = humansHere(), want = ATTRACT ? CONFIG.buddiesAttract : humans >= 2 ? CONFIG.buddiesMany : CONFIG.buddiesAlone;
+  while (host.bots.size > want) { const id = [...host.bots.keys()].pop(); host.t.h.forEach((w, i) => { if (w === id) release(i); }); host.bots.delete(id); }
+  while (host.bots.size < want) {
+    const taken = takenBuddies(); taken.add(me.a);
+    const a = BUDDIES.findIndex((_, k) => !taken.has(k)), id = "~b" + Math.random().toString(36).slice(2, 6), L = layout(host.t);
+    host.bots.set(id, makeBot(id, a < 0 ? host.bots.size : a, rnd(0.2, 0.8) * W, L.trackY - 1.5 * L.u, now));
+  }
+}
+function thinkMs(now) { const [a, b] = CONFIG.buddyThinkMs, busy = !ATTRACT && now - Math.max(host.humanAt, me.inputAt) < 10000; return rnd(a, b) * (busy ? 1.6 : 1); }
+function pickShape(b, t, L, now) {
+  const others = new Set([...host.bots.values()].filter((o) => o !== b && o.goal).map((o) => o.goal.i));
+  const open = t.s.map((_, i) => i).filter((i) => wagonFor(t, i) >= 0 && placedIn(t, i) < 0);
+  const left = open.filter((i) => !others.has(i) && !(t.h[i] && !isBotId(t.h[i]))).length; // what's still free for anyone
+  if (humansHere() > 0 && left <= 1 && now - Math.max(host.humanAt, me.inputAt) < CONFIG.lastAloneMs) return -2; // the last wagon is for the people
+  const free = open.filter((i) => !t.h[i] && !others.has(i) && now - host.touched[i] > CONFIG.buddyWaitMs);
+  free.sort((p, q) => Math.hypot(L.rest[p].x - b.x, L.rest[p].y - b.y) - Math.hypot(L.rest[q].x - b.x, L.rest[q].y - b.y) + rnd(-0.5, 0.5) * L.u);
+  return free.length ? free[0] : -1;
+}
+function botTick(b, dt, now) {
+  const t = host.t, L = layout(t), arrived = view.id === t.id && now - view.seenAt > CONFIG.arriveMs;
+  if (b.hold >= 0 && t.h[b.hold] !== b.id) { b.hold = -1; b.goal = null; b.readyAt = now + thinkMs(now); } // a person took it from me
+  if (t.ph !== "play" || !arrived) { if (b.hold >= 0) applyDrop(b.id, { t: t.id, i: b.hold, k: -1 }); b.hold = -1; b.goal = null; return idle(b, dt, L, now); }
+  if (!b.goal) {
+    if (now < b.readyAt) return idle(b, dt, L, now);
+    const i = pickShape(b, t, L, now), last = t.s.findIndex((_, j) => wagonFor(t, j) >= 0 && placedIn(t, j) < 0 && !t.h[j]);
+    if (i === -2 && last >= 0 && ![...host.bots.values()].some((o) => o.goal)) b.goal = { i: last, stage: "point", until: 0 }; // the last one is left for people: go and hover over it, a gentle hint
+    else if (i < 0) { b.readyAt = now + 700; return idle(b, dt, L, now); }
+    else { const k = wagonFor(t, i), wrongs = t.w.map((_, j) => j).filter((j) => j !== k);
+      b.goal = { i, k, stage: "fetch", wrong: wrongs.length && Math.random() < CONFIG.buddyOops ? wrongs[Math.floor(Math.random() * wrongs.length)] : -1, pause: 0 }; }
+  }
+  const g = b.goal;
+  if (g.stage !== "carry" && (t.h[g.i] || placedIn(t, g.i) >= 0)) { b.goal = null; b.readyAt = now + 600; return; } // someone else got there first
+  if (g.pause > now) return; // hovering over the wrong wagon, wobbling
+  const to = g.stage === "point" ? { x: L.rest[g.i].x, y: L.rest[g.i].y - L.rs - 0.4 * L.u } : g.stage === "fetch" ? L.rest[g.i] : L.holes[g.wrong >= 0 ? g.wrong : g.k];
+  const dx = to.x - b.x, dy = to.y - b.y, d = Math.hypot(dx, dy), step = CONFIG.buddySpeed * L.u * dt * (d < L.u ? 0.6 + 0.4 * d / L.u : 1);
+  if (d > Math.max(step, 2)) { b.x += (dx / d) * step; b.y += (dy / d) * step; return; }
+  b.x = to.x; b.y = to.y;
+  if (g.stage === "point") { if (!g.until) g.until = now + 2500; if (now > g.until) { b.goal = null; b.readyAt = now + rnd(4000, 7000); } }
+  else if (g.stage === "fetch") { if (applyGrab(b.id, { t: t.id, i: g.i })) { b.hold = g.i; g.stage = "carry"; } else b.goal = null; }
+  else if (g.wrong >= 0) { g.wrong = -1; g.pause = now + 900; }
+  else { applyDrop(b.id, { t: t.id, i: g.i, k: g.k }); b.hold = -1; b.goal = null; b.readyAt = now + thinkMs(now); }
+}
+/** Between shapes a buddy floats near its own spot, bobbing: beside the train if there's room (wide screens), else above it. */
+function idle(b, dt, L, now) {
+  const list = [...host.bots.keys()], j = list.indexOf(b.id), n = list.length, sideW = L.x0 - L.side, right = j % 2 === 1;
+  let hx = right ? W - L.side - sideW / 2 : L.side + sideW / 2, hy = L.trackY - (0.75 + 0.75 * Math.floor(j / 2)) * L.u;
+  if (sideW < 0.8 * L.u) { hx = W * (0.2 + (n > 1 ? (0.6 * j) / (n - 1) : 0.3)); hy = Math.max(L.top + 0.45 * L.u, L.trackY - 1.55 * L.u); }
+  hy += Math.sin(now / 700 + j) * 0.08 * L.u;
+  const dx = hx - b.x, dy = hy - b.y, d = Math.hypot(dx, dy), step = 1.6 * L.u * dt;
+  if (d > step) { b.x += (dx / d) * step; b.y += (dy / d) * step; }
+}
+function publishBots(now) {
+  host.lastBots = now;
+  const L = layout(host.t);
+  const json = JSON.stringify([...host.bots.values()].map((b) => { const [k, x, y] = encode(L, b.x, b.y); return { i: b.id, a: b.a, k, x, y, h: b.hold, m: b.goal ? 1 : 0, o: b.goal && b.goal.pause > now ? 1 : 0 }; }));
+  if (json !== host.botsJson) { host.botsJson = json; net.setShared("buddies", json); }
+}
+
+// ── ME ──────────────────────────────────────────────────────────────────────────────
+const pointers = new Map(); // pointerId -> { x, y, drag (shape index or -1), ox, oy (grab offset), at, ok (the host confirmed) }
+const me = { a: 0, pend: new Map(), wrong: [], stuck: new Map(), fRaw: "", lastF: 0, inputAt: -1e9, touched: false, hover: null };
+/** A finger came down at p: pick up the nearest free shape within reach (shown at once; the host confirms). */
+function grabAt(p, now) {
+  const t = train(); if (!t || t.ph !== "play" || !view.arrived) return false;
+  const L = layout(t), mine = new Set([...pointers.values()].map((q) => q.drag));
+  let best = -1, bd = Infinity;
+  t.s.forEach((_, i) => {
+    const v = view.shapes[i], who = t.h[i];
+    if (!v || placedIn(t, i) >= 0 || me.pend.has(i) || mine.has(i) || v.mode !== "rest" && v.mode !== "other" || popScale(i, now) < 0.6) return;
+    if (who && who !== net.sessionId && !isBotId(who) && livePlayers().includes(who)) return; // another person has it
+    const d = Math.hypot(v.x - p.x, v.y - p.y);
+    if (d < Math.max(L.rs * 1.4, L.rs + CONFIG.pickPx) && d < bd) { bd = d; best = i; }
+  });
+  if (best < 0) return false;
+  const v = view.shapes[best];
+  Object.assign(p, { drag: best, ox: v.x - p.x, oy: v.y - p.y, at: now, ok: false, v0: t.v });
+  if (isHost()) p.ok = applyGrab(net.sessionId, { t: t.id, i: best }); else net.send("grab", { t: t.id, i: best });
+  sfx("pick");
+  return true;
+}
+/** Which wagon a shape let go at (x, y) lands in: the nearest within reach (its own wagon wins a near tie), else -1. */
+function wagonAt(t, L, i, x, y) {
+  let near = -1, nd = Infinity, own = -1, od = Infinity;
+  for (let k = 0; k < t.w.length; k++) {
+    const d = Math.hypot(L.holes[k].x - x, L.holes[k].y - y);
+    if (d > CONFIG.dropRadius * L.u) continue;
+    if (d < nd) { nd = d; near = k; }
+    if (t.w[k] === t.s[i][0] && !t.f[k]) { own = k; od = d; }
+  }
+  return own >= 0 && od < nd + 0.2 * L.u ? own : near;
+}
+/** A finger let go of its shape: into the wagon at once if it fits (the host confirms), else it hops back to its spot. */
+function dropFrom(p, cancel, now) {
+  const i = p.drag; p.drag = -1;
+  const t = train(); if (!t || !t.s[i]) return;
+  const L = layout(t), x = p.x + p.ox, y = p.y + p.oy, k = cancel ? -1 : wagonAt(t, L, i, x, y), v = view.shapes[i];
+  if (k >= 0 && t.w[k] === t.s[i][0] && !t.f[k] && t.ph === "play") {
+    me.pend.set(i, { k, until: now + 1500 });
+    sfx("clunk"); speak(CONFIG.shapes[t.s[i][0]]); burst(L.holes[k].x, L.holes[k].y, 18, PAINT);
+  } else if (k >= 0) { me.wrong[i] = (me.wrong[i] || 0) + 1; if (v) { v.wob = now; v.hop = true; } sfx("boop"); }
+  else if (v) { v.hop = true; sfx("hop"); }
+  if (isHost()) applyDrop(net.sessionId, { t: t.id, i, k }); else net.send("drop", { t: t.id, i, k });
+}
+function myTick(t, now) {
+  for (const p of pointers.values()) { // the host's answer to my grabs
+    if (p.drag < 0) continue;
+    const who = t.h[p.drag];
+    if (who === net.sessionId && t.v > p.v0) p.ok = true; // a newer train than the one I grabbed in says it's mine
+    const lost = placedIn(t, p.drag) >= 0 || (who && who !== net.sessionId && (!isBotId(who) || now - p.at > 1200)) || (!who && (p.ok || now - p.at > 1200));
+    if (lost) p.drag = -1; // someone else got it first (or the host let it go): it glides away from under my finger
+  }
+  for (const [i, d] of me.pend) if (placedIn(t, i) >= 0 || now > d.until || (t.h[i] && t.h[i] !== net.sessionId)) me.pend.delete(i);
+  if (!isHost()) t.h.forEach((who, i) => { // the host still thinks I hold a shape I let go of (a lost drop): say so again
+    if (who !== net.sessionId || [...pointers.values()].some((p) => p.drag === i)) { me.stuck.delete(i); return; }
+    const since = me.stuck.get(i) ?? now; me.stuck.set(i, since);
+    if (now - since > 1500) { net.send("drop", { t: t.id, i, k: -1 }); me.stuck.set(i, now); }
+  });
+  if (now - me.lastF > 80) { // my finger and the shapes in my hand, ~12 times a second when they move
+    const L = layout(t), down = [...pointers.values()], prim = down[0] || (me.hover && now - me.hover.at < 3000 ? me.hover : null);
+    const f = JSON.stringify({ t: t.id, p: prim ? encode(L, prim.x, prim.y) : 0, d: down.filter((p) => p.drag >= 0).map((p) => [p.drag, ...encode(L, p.x + p.ox, p.y + p.oy)]) });
+    if (f !== me.fRaw) { me.fRaw = f; me.lastF = now; net.me.set("f", f); }
+  }
+}
+/** Two players took one animal at once (the joiner's first state can be empty), or a buddy has mine: the later sessionId picks again. */
+function fixBuddy() {
+  const others = livePlayers().filter((id) => id !== net.sessionId), botAs = botList().map((b) => b.a);
+  if (!others.some((id) => Number(S.entities.players[id]?.a) === me.a && id < net.sessionId) && !botAs.includes(me.a)) return;
+  const taken = new Set([...others.map((id) => Number(S.entities.players[id]?.a)), ...botAs]), free = BUDDIES.findIndex((_, k) => !taken.has(k));
+  if (free >= 0) { me.a = free; net.me.set("a", free); }
+}
+
+// ── VIEW ────────────────────────────────────────────────────────────────────────────
+// Everything here is this screen's own: animation clocks start when THIS screen sees a change.
+const view = { id: -1, seenAt: 0, partyAt: 0, arrived: false, shapes: [], filled: [], bump: [], cheerAt: -1e9, hintFrom: -1, puffAt: 0, chuffAt: 0, tootAt: -1e9 };
+let curBots = [], curFingers = [];
+const fCache = new Map(), botViews = new Map(), fingerViews = new Map(), headOff = new Map();
+function playerF(id) { const raw = (S.entities.players || {})[id]?.f; let c = fCache.get(id); if (!c || c.raw !== raw) { c = { raw, v: parse(raw, null) }; fCache.set(id, c); } return c.v; }
+function syncView(t, now) {
+  if (t.id !== view.id) { // a new train (or the first one this screen sees: if it's already under way, skip its arrival)
+    const late = view.id < 0 && (t.ph !== "play" || t.f.some(Boolean));
+    Object.assign(view, { id: t.id, seenAt: late ? now - CONFIG.arriveMs - 2000 : now, partyAt: 0, filled: t.f.slice(), bump: t.w.map(() => -1e9), hintFrom: -1 });
+    view.shapes = t.s.map(() => ({ x: 0, y: 0, r: 0, rot: 0, mode: "", tw: null, wob: -1e9, hop: false }));
+    for (const p of pointers.values()) p.drag = -1;
+    me.pend.clear(); me.stuck.clear(); me.wrong = t.s.map(() => 0);
+  }
+  view.arrived = now - view.seenAt > CONFIG.arriveMs;
+  t.f.forEach((on, k) => { if (on && !view.filled[k]) onFilled(t, k, now); });
+  view.filled = t.f.slice();
+  if (t.ph === "party" && !view.partyAt) startParty(t, now);
+}
+function onFilled(t, k, now) {
+  const L = layout(t), i = t.s.findIndex((s) => s[0] === t.w[k]);
+  view.bump[k] = now;
+  if (!me.pend.has(i)) { sfx("clunk"); speak(CONFIG.shapes[t.w[k]]); burst(L.holes[k].x, L.holes[k].y, 18, PAINT); } // my own drop already did this
+  if (!isBotId(t.by[k])) { view.cheerAt = now; for (const b of curBots) hearts(b.x, b.y - 0.5 * L.u, 3); } // a person did it: the buddies cheer
+}
+function startParty(t, now) {
+  const L = layout(t);
+  view.partyAt = now; sfx("toot"); sfx("tune");
+  const cx = L.engineX + 0.66 * L.u, cy = L.trackY - 1.2 * L.u;
+  for (let r = 0; r < 3; r++) particles.push({ kind: "ring", x: cx, y: cy, vx: 6, vy: -28 * (L.u / 80), wait: r * 0.33, life: 1.6, max: 1.6, size: 0.12 * L.u, grow: 0.5 * L.u, color: "#ffffff" });
+  for (let c = 0; c < 70; c++) particles.push({ kind: "conf", x: rnd(0, W), y: rnd(-40, -10), vx: rnd(-20, 20), vy: rnd(50, 110), wait: rnd(0, 1.4), life: rnd(2.2, 3.2), max: 3.2, size: rnd(6, 11), spin: rnd(-6, 6), color: PAINT[c % PAINT.length] });
+}
+/** How far the train is from its stop, in px (negative: still coming in from the left). */
+function trainOffset(L, now) {
+  if (view.partyAt) { const e = now - view.partyAt - CONFIG.tootMs; return e <= 0 ? 0 : Math.pow(e / (CONFIG.partyMs - CONFIG.tootMs), 2) * (W - L.x0 + 0.5 * L.u); }
+  const p = clamp((now - view.seenAt) / CONFIG.arriveMs, 0, 1);
+  return -Math.pow(1 - p, 3) * (L.x0 + (L.n + ENGINE_U) * L.u + L.u);
+}
+const ease = (p) => (p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2);
+const backOut = (p) => 1 + 2.4 * Math.pow(p - 1, 3) + 1.4 * Math.pow(p - 1, 2);
+/** Loose shapes pop up when the train stops and pop away when it leaves. */
+function popScale(i, now) {
+  const p = (now - (view.seenAt + CONFIG.arriveMs - 350 + i * 90)) / 380;
+  let s = p >= 1 ? 1 : p <= 0 ? 0 : backOut(p);
+  if (view.partyAt) s *= clamp(1 - (now - view.partyAt - 300) / 350, 0, 1);
+  return s;
+}
+/** A wagon's bounce: when it is filled, and gently over and over when its shape needs a hint. */
+function wagonLift(t, k, L, now) {
+  let y = -Math.sin(clamp((now - view.bump[k]) / 380, 0, 1) * Math.PI) * 0.12 * L.u;
+  if (needsHint(t, k)) y -= Math.abs(Math.sin(now / 260)) * 0.1 * L.u;
+  return y;
+}
+const needsHint = (t, k) => !t.f[k] && t.s.some((s, i) => s[0] === t.w[k] && (me.wrong[i] || 0) >= CONFIG.wrongHint && placedIn(t, i) < 0);
+function updateBots(L, dt, now) {
+  const out = [], hosting = isHost() && host.wasHost;
+  if (hosting) for (const b of host.bots.values()) out.push({ i: b.id, a: b.a, x: b.x, y: b.y, h: b.hold, m: b.goal ? 1 : 0, o: b.goal && b.goal.pause > now ? 1 : 0 });
+  else for (const b of shared("buddies", [])) { // snapshots ~12 a second: each buddy eases toward its latest one, so it glides
+    const q = decode(L, [b.k, b.x, b.y]); if (!q) continue;
+    let v = botViews.get(b.i);
+    if (!v || Math.hypot(v.x - q.x, v.y - q.y) > 6 * L.u) { v = { x: q.x, y: q.y }; botViews.set(b.i, v); }
+    const e = 1 - Math.pow(0.0005, dt); v.x += (q.x - v.x) * e; v.y += (q.y - v.y) * e; v.seen = now;
+    out.push({ i: b.i, a: b.a, x: v.x, y: v.y, h: b.h, m: b.m, o: b.o });
+  }
+  for (const [id, v] of botViews) if (hosting || v.seen !== now) botViews.delete(id);
+  curBots = out;
+}
+const botList = () => (curBots.length ? curBots : isHost() && host.wasHost ? [...host.bots.values()].map((b) => ({ i: b.id, a: b.a })) : shared("buddies", []));
+function updateFingers(t, L, dt, now) { // other people's fingers, drawn as their animal buddy
+  const out = [];
+  for (const id of livePlayers()) {
+    if (id === net.sessionId) continue;
+    const f = playerF(id), q = f && f.t === t.id && Array.isArray(f.p) ? decode(L, f.p) : null;
+    let v = fingerViews.get(id);
+    if (!v) { v = { x: q ? q.x : W / 2, y: q ? q.y : H / 2, a: 0 }; fingerViews.set(id, v); }
+    if (q) { if (v.a < 0.05) { v.x = q.x; v.y = q.y; } const e = 1 - Math.pow(0.0005, dt); v.x += (q.x - v.x) * e; v.y += (q.y - v.y) * e; }
+    v.a += ((q ? 1 : 0) - v.a) * Math.min(1, dt * 5); v.b = Number(S.entities.players[id]?.a) || 0; v.seen = now;
+    if (v.a > 0.02) out.push(v);
+  }
+  for (const [id, v] of fingerViews) if (v.seen !== now) fingerViews.delete(id);
+  curFingers = out;
+}
+/** Where someone else holds shape i: under their finger, or in a buddy's paws. */
+function holderPos(t, L, i, who) {
+  if (isBotId(who)) { const b = curBots.find((x) => x.i === who); return b ? { x: b.x, y: b.y } : null; }
+  const e = dragsOf(who, t).find((d) => d[0] === i);
+  return e ? decode(L, e.slice(1)) : null;
+}
+/** Every loose shape's drawn spot: in my hand, in a wagon, in someone else's hand, or at rest. Changes glide (a hop back home). */
+function updateShapes(t, L, off, dt, now) {
+  const myDrag = new Map(); for (const p of pointers.values()) if (p.drag >= 0) myDrag.set(p.drag, p);
+  t.s.forEach((_, i) => {
+    const v = view.shapes[i]; if (!v) return;
+    const pend = me.pend.get(i), k = pend ? pend.k : placedIn(t, i), who = t.h[i], drag = myDrag.get(i), spot = L.rest[i];
+    let mode = "rest", x = spot.x, y = spot.y, r = L.rs, rot = spot.rot;
+    if (drag) { mode = "me"; x = clamp(drag.x + drag.ox, 0, W); y = clamp(drag.y + drag.oy, 0, H); r = L.rs * 1.12; rot = 0; }
+    else if (k >= 0) { mode = "hole"; x = L.holes[k].x + off; y = L.holes[k].y + wagonLift(t, k, L, now); r = L.rh * 0.94; rot = view.partyAt ? Math.sin(now / 130 + i) * 0.22 : 0; }
+    else if (who && who !== net.sessionId) { const q = holderPos(t, L, i, who); if (q) { mode = "other"; x = q.x; y = q.y; r = L.rs * 1.08; rot = 0; } }
+    if (mode === "me" || mode === "other") { // a carried shape shrinks toward hole size as it nears the train, so the holes stay in view
+      const near = Math.min(...L.holes.map((hh) => Math.hypot(hh.x + off - x, hh.y - y))), f = clamp((near - 0.5 * L.u) / (1.4 * L.u), 0, 1);
+      r = L.rh * 1.05 + (r - L.rh * 1.05) * f;
+    }
+    if (!v.mode) { Object.assign(v, { x, y, r, rot, mode }); return; } // first sight: no glide
+    if (mode !== v.mode) { v.tw = { fx: v.x, fy: v.y, fr: v.r, frot: v.rot, t0: now, dur: mode === "rest" ? 480 : mode === "hole" ? 240 : 0, arc: mode === "rest" ? (v.hop ? 0.7 : 0.25) : 0 }; v.hop = false; v.mode = mode; }
+    if (mode === "me") { v.x = x; v.y = y; v.r += (r - v.r) * Math.min(1, dt * 14); v.rot *= 0.8; }
+    else if (mode === "other") { const e = 1 - Math.pow(0.0004, dt); v.x += (x - v.x) * e; v.y += (y - v.y) * e; v.r += (r - v.r) * e; v.rot *= 0.9; }
+    else if (v.tw && now - v.tw.t0 < v.tw.dur) { const p = (now - v.tw.t0) / v.tw.dur, e = ease(p); v.x = v.tw.fx + (x - v.tw.fx) * e; v.y = v.tw.fy + (y - v.tw.fy) * e - Math.sin(Math.PI * p) * v.tw.arc * L.u; v.r = v.tw.fr + (r - v.tw.fr) * e; v.rot = v.tw.frot + (rot - v.tw.frot) * e; }
+    else { v.x = x; v.y = y; v.r = r; v.rot = rot; }
+  });
+}
+
+// ── SOUND ───────────────────────────────────────────────────────────────────────────
+let audio = null, master = null, noise = null, muted = false;
+try { muted = localStorage.getItem("mpa-mute") === "1"; } catch {}
+const NOTES = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51, 1567.98, 1760]; // C major pentatonic, C5 to A6
+/** Created (or resumed) on the first touch: browsers keep sound off until then. */
+function wakeAudio() {
+  if (ATTRACT) return;
+  if (!audio) {
+    try {
+      audio = new (window.AudioContext || window.webkitAudioContext)();
+      master = audio.createGain(); master.gain.value = muted ? 0 : CONFIG.volume; master.connect(audio.destination);
+      noise = audio.createBuffer(1, Math.floor(audio.sampleRate * 0.3), audio.sampleRate); const d = noise.getChannelData(0); for (let k = 0; k < d.length; k++) d[k] = Math.random() * 2 - 1;
+    } catch { audio = null; }
+  }
+  if (audio && audio.state === "suspended") audio.resume().catch(() => {});
+}
+function tone(freq, dur, { type = "sine", vol = 0.4, at = 0, to = freq, attack = 0.015 } = {}) {
+  const t0 = audio.currentTime + at, o = audio.createOscillator(), g = audio.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t0); if (to !== freq) o.frequency.exponentialRampToValueAtTime(to, t0 + dur);
+  g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(vol, t0 + attack); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(master); o.start(t0); o.stop(t0 + dur + 0.05);
+}
+function sfx(kind) {
+  if (!audio || muted) return;
+  try {
+    if (kind === "tick") tone(NOTES[5 + Math.floor(Math.random() * 5)], 0.14, { vol: 0.14 });
+    if (kind === "pick") tone(NOTES[2], 0.14, { type: "triangle", vol: 0.28, to: NOTES[4] });
+    if (kind === "hop") tone(NOTES[4], 0.16, { type: "triangle", vol: 0.16, to: NOTES[2] });
+    if (kind === "boop") tone(392, 0.24, { type: "triangle", vol: 0.3, to: 329.63 }); // G4 down to E4: a friendly "boop"
+    if (kind === "clunk") { tone(150, 0.16, { vol: 0.6, to: 75, attack: 0.006 }); tone(NOTES[5], 0.8, { vol: 0.3, at: 0.08 }); tone(NOTES[7], 0.7, { vol: 0.12, at: 0.08 }); }
+    if (kind === "toot") for (const at of [0, 0.45]) { tone(392, 0.36, { type: "triangle", vol: 0.26, at, attack: 0.05 }); tone(659.25, 0.36, { type: "sine", vol: 0.2, at, attack: 0.05 }); }
+    if (kind === "tune") [2, 3, 4, 3, 5, 4, 3, 5].forEach((n, k) => tone(NOTES[n], 0.22, { type: "triangle", vol: 0.2, at: 1.0 + k * 0.17 }));
+    if (kind === "chuff") { const s = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain(), t0 = audio.currentTime; s.buffer = noise; f.type = "bandpass"; f.frequency.value = 700; g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.12, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.14); s.connect(f).connect(g).connect(master); s.start(t0); s.stop(t0 + 0.2); }
+  } catch {}
+}
+/** Say a short word (a shape's name). Never throws, never lags: anything still queued is dropped first. */
+function speak(word) {
+  if (!CONFIG.speak || muted || ATTRACT || !audio) return;
+  try {
+    const s = window.speechSynthesis; if (!s || typeof SpeechSynthesisUtterance === "undefined") return;
+    s.cancel(); const u = new SpeechSynthesisUtterance(word); u.rate = 0.9; u.pitch = 1.25; u.volume = 0.8; s.speak(u);
+  } catch {}
+}
+function setMute(on) {
+  muted = on; $("mute").textContent = on ? "🔇" : "🔊";
+  try { localStorage.setItem("mpa-mute", on ? "1" : "0"); } catch {}
+  if (master) master.gain.value = on ? 0 : CONFIG.volume;
+  if (on) try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch {}
+}
+
+// ── DRAW ────────────────────────────────────────────────────────────────────────────
+const particles = [];
+const TAU = Math.PI * 2;
+function shade(hex, f) { const n = parseInt(hex.slice(1), 16), c = (s) => Math.round(((n >> s) & 255) * f); return `rgb(${c(16)},${c(8)},${c(0)})`; }
+function tint(hex, f) { const n = parseInt(hex.slice(1), 16), c = (s) => Math.round(((n >> s) & 255) + (255 - ((n >> s) & 255)) * f); return `rgb(${c(16)},${c(8)},${c(0)})`; }
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function circle(x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); }
+function burst(x, y, n, colors) { for (let k = 0; k < n; k++) { const a = rnd(0, TAU), s = rnd(60, 180); particles.push({ kind: "spark", x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 40, life: rnd(0.5, 0.9), max: 0.9, size: rnd(3, 6), color: colors[k % colors.length] }); } }
+function hearts(x, y, n) { for (let k = 0; k < n; k++) particles.push({ kind: "heart", x: x + rnd(-14, 14), y, vx: rnd(-12, 12), vy: rnd(-70, -45), wait: k * 0.12, life: 1.3, max: 1.3, size: rnd(8, 12), color: "#ff6b8b" }); }
+
+// Shape outlines at radius 1 (drawn scaled), built once.
+const PATHS = {};
+function roundedPoly(p, pts, rad) {
+  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], n = pts.length, m0 = mid(pts[n - 1], pts[0]);
+  p.moveTo(m0[0], m0[1]);
+  for (let k = 0; k < n; k++) { const a = pts[k], m = mid(a, pts[(k + 1) % n]); p.arcTo(a[0], a[1], m[0], m[1], rad); }
+  p.closePath();
+}
+function shapePath(kind) {
+  if (PATHS[kind]) return PATHS[kind];
+  const p = new Path2D(), name = CONFIG.shapes[kind], ring = (n, r, a0, inner) => Array.from({ length: n }, (_, k) => { const a = a0 + (k * TAU) / n, rr2 = inner && k % 2 ? inner : r; return [Math.cos(a) * rr2, Math.sin(a) * rr2]; });
+  if (name === "square") p.roundRect(-0.8, -0.8, 1.6, 1.6, 0.2);
+  else if (name === "triangle") roundedPoly(p, [[0, -0.98], [1.0, 0.74], [-1.0, 0.74]], 0.17);
+  else if (name === "star") roundedPoly(p, ring(10, 1.04, -Math.PI / 2, 0.5), 0.09);
+  else if (name === "heart") { p.moveTo(0, 0.9); p.bezierCurveTo(-0.3, 0.64, -1.02, 0.26, -1.0, -0.28); p.bezierCurveTo(-0.98, -0.8, -0.32, -1.02, 0, -0.56); p.bezierCurveTo(0.32, -1.02, 0.98, -0.8, 1.0, -0.28); p.bezierCurveTo(1.02, 0.26, 0.3, 0.64, 0, 0.9); p.closePath(); }
+  else if (name === "diamond") roundedPoly(p, [[0, -1.04], [0.74, 0], [0, 1.04], [-0.74, 0]], 0.12);
+  else if (name === "oval") p.ellipse(0, 0, 1.04, 0.64, 0, 0, TAU);
+  else if (name === "hexagon") roundedPoly(p, ring(6, 0.98, 0), 0.12);
+  else if (name === "crescent") { p.arc(0, 0, 1, 0.878, TAU - 0.878, false); p.arc(0.42, 0, 0.8, -1.294, 1.294, true); p.closePath(); }
+  else p.arc(0, 0, 0.94, 0, TAU); // circle (and anything new in CONFIG.shapes until it gets its own outline)
+  return (PATHS[kind] = p);
+}
+const FACE = { triangle: [0, 0.24, 0.72], star: [0, 0.06, 0.62], heart: [0, -0.1, 0.84], crescent: [-0.6, 0.02, 0.5], diamond: [0, 0, 0.66], oval: [0, 0, 0.84] }; // where the face sits: dx, dy, size
+/** A face at (cx, cy) of size s in the current transform. mood: "smile", "happy" (in a wagon), "lift" (picked up, "ooh"). */
+function drawFace(cx, cy, s, mood, lx, ly, blink) {
+  const ink = "#3a2418", ex = 0.3 * s, ey = cy - 0.1 * s;
+  ctx.lineCap = "round";
+  for (const sx of [-1, 1]) {
+    if (mood === "happy") { ctx.strokeStyle = ink; ctx.lineWidth = 0.08 * s; ctx.beginPath(); ctx.arc(cx + sx * ex, ey + 0.05 * s, 0.11 * s, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke(); }
+    else {
+      ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.ellipse(cx + sx * ex, ey, 0.15 * s, 0.17 * s * blink, 0, 0, TAU); ctx.fill();
+      if (blink > 0.5) { ctx.fillStyle = ink; circle(cx + sx * ex + lx * 0.055 * s, ey + ly * 0.06 * s, 0.085 * s); ctx.fill(); ctx.fillStyle = "#fff"; circle(cx + sx * ex + lx * 0.055 * s - 0.03 * s, ey + ly * 0.06 * s - 0.03 * s, 0.025 * s); ctx.fill(); }
+    }
+    ctx.fillStyle = "#ff7f9a55"; circle(cx + sx * 0.52 * s, cy + 0.13 * s, 0.1 * s); ctx.fill();
+  }
+  ctx.fillStyle = ink; ctx.strokeStyle = ink; ctx.lineWidth = 0.07 * s;
+  if (mood === "happy") { ctx.beginPath(); ctx.arc(cx, cy + 0.1 * s, 0.2 * s, 0.15, Math.PI - 0.15); ctx.closePath(); ctx.fill(); ctx.fillStyle = "#ff8fa3"; ctx.beginPath(); ctx.ellipse(cx, cy + 0.24 * s, 0.09 * s, 0.05 * s, 0, 0, TAU); ctx.fill(); }
+  else if (mood === "lift") { ctx.beginPath(); ctx.ellipse(cx, cy + 0.22 * s, 0.08 * s, 0.1 * s, 0, 0, TAU); ctx.fill(); }
+  else { ctx.beginPath(); ctx.arc(cx, cy + 0.05 * s, 0.18 * s, 0.3, Math.PI - 0.3); ctx.stroke(); }
+}
+/** Where a face at (x, y) should look: toward the nearest finger or buddy, as a vector up to length 1. */
+function lookFrom(x, y) {
+  let best = null, bd = Infinity;
+  for (const p of pointers.values()) { const d = Math.hypot(p.x - x, p.y - y); if (d < bd) { bd = d; best = p; } }
+  for (const p of curFingers) { const d = Math.hypot(p.x - x, p.y - y); if (d < bd) { bd = d; best = p; } }
+  for (const p of curBots) { const d = Math.hypot(p.x - x, p.y - y); if (d > 4 && d < bd) { bd = d; best = p; } }
+  if (!best || bd < 1) return [0, 0];
+  const k = Math.min(1, bd / 60) / bd; return [(best.x - x) * k, (best.y - y) * k];
+}
+/** A chunky wooden shape with a face. wave: the arms wave (the train is leaving). */
+function drawShape(kind, colour, x, y, r, rot, mood, wave, now, seed) {
+  if (r < 1) return;
+  const p = shapePath(kind), dark = shade(colour, 0.6), [lx0, ly0] = lookFrom(x, y), c = Math.cos(-rot), s = Math.sin(-rot);
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot); ctx.scale(r, r);
+  if (wave) for (const sx of [-1, 1]) { // little arms
+    const a = Math.sin(now / 120 + seed + sx) * 0.5, hx = sx * (1.25 + 0.05 * a), hy = -0.45 + a * 0.35;
+    ctx.strokeStyle = dark; ctx.lineWidth = 0.12; ctx.lineCap = "round"; ctx.beginPath(); ctx.moveTo(sx * 0.8, 0); ctx.quadraticCurveTo(sx * 1.1, -0.05, hx, hy); ctx.stroke();
+    ctx.fillStyle = colour; circle(hx, hy, 0.16); ctx.fill(); ctx.lineWidth = 0.06; ctx.stroke();
+  }
+  ctx.save(); ctx.translate(0, 0.13); ctx.fillStyle = dark; ctx.fill(p); ctx.restore(); // the wooden edge
+  ctx.fillStyle = colour; ctx.fill(p);
+  ctx.save(); ctx.clip(p);
+  const g = ctx.createLinearGradient(-1, -1, 0.6, 1); g.addColorStop(0, "#ffffff70"); g.addColorStop(0.55, "#ffffff00"); ctx.fillStyle = g; ctx.fillRect(-1.2, -1.2, 2.4, 2.4);
+  ctx.strokeStyle = "#5a320f18"; ctx.lineWidth = 0.05; for (let k = 0; k < 3; k++) { ctx.beginPath(); ctx.arc(-1.5, 1.4, 1.2 + k * 0.38, -1.4, 0); ctx.stroke(); } // wood grain
+  ctx.restore();
+  ctx.lineWidth = 0.1; ctx.strokeStyle = dark; ctx.lineJoin = "round"; ctx.stroke(p);
+  const f = FACE[CONFIG.shapes[kind]] || [0, 0, 0.92], blink = (now + seed * 977) % 4200 < 130 ? 0.15 : 1;
+  drawFace(f[0], f[1], f[2], mood, lx0 * c - ly0 * s, lx0 * s + ly0 * c, blink);
+  ctx.restore();
+}
+/** The shape-hole in a wagon's side (glowing when it's a hint). */
+function drawHole(kind, x, y, r, glow, now) {
+  if (glow) {
+    const a = 0.45 + 0.3 * Math.sin(now / 200), g = ctx.createRadialGradient(x, y, r * 0.4, x, y, r * 2);
+    g.addColorStop(0, `rgba(255,240,150,${a})`); g.addColorStop(1, "rgba(255,240,150,0)"); ctx.fillStyle = g; circle(x, y, r * 2); ctx.fill();
+  }
+  const p = shapePath(kind);
+  ctx.save(); ctx.translate(x, y); ctx.scale(r, r);
+  ctx.lineWidth = glow ? 0.34 : 0.24; ctx.lineJoin = "round"; ctx.strokeStyle = glow ? "#fff3a8" : "#ffffffaa"; ctx.stroke(p);
+  ctx.fillStyle = "#4a3426"; ctx.fill(p);
+  ctx.save(); ctx.clip(p); ctx.translate(0, 0.22); ctx.lineWidth = 0.4; ctx.strokeStyle = "#00000060"; ctx.stroke(p); ctx.restore(); // depth
+  ctx.restore();
+}
+function wheel(x, y, r, turn) {
+  ctx.fillStyle = "#4a3b36"; circle(x, y, r); ctx.fill();
+  ctx.fillStyle = "#ffcf5a"; circle(x, y, r * 0.68); ctx.fill();
+  ctx.strokeStyle = "#4a3b36"; ctx.lineWidth = Math.max(1.5, r * 0.16); ctx.beginPath();
+  for (let k = 0; k < 3; k++) { const a = turn + (k * Math.PI) / 3; ctx.moveTo(x - Math.cos(a) * r * 0.66, y - Math.sin(a) * r * 0.66); ctx.lineTo(x + Math.cos(a) * r * 0.66, y + Math.sin(a) * r * 0.66); }
+  ctx.stroke(); ctx.fillStyle = "#4a3b36"; circle(x, y, r * 0.2); ctx.fill();
+}
+function drawWagon(t, k, L, off, now) {
+  const u = L.u, x = L.x0 + k * u + off, lift = wagonLift(t, k, L, now), ty = L.trackY, col = wagonColour(t, k), dark = shade(col, 0.62);
+  ctx.fillStyle = "#5b4a42"; ctx.fillRect(x + 0.9 * u, ty - 0.36 * u, 0.2 * u, 0.07 * u); // coupling
+  wheel(x + 0.26 * u, ty - 0.18 * u, 0.13 * u, off / (0.13 * u)); wheel(x + 0.74 * u, ty - 0.18 * u, 0.13 * u, off / (0.13 * u));
+  const top = ty - 1.04 * u + lift, h = 0.82 * u;
+  rr(x + 0.05 * u, top, 0.9 * u, h, 0.12 * u); ctx.fillStyle = col; ctx.fill(); ctx.lineWidth = Math.max(2, 0.045 * u); ctx.strokeStyle = dark; ctx.stroke();
+  ctx.strokeStyle = shade(col, 0.88); ctx.lineWidth = Math.max(1, 0.02 * u); ctx.beginPath(); for (const fx of [0.3, 0.7]) { ctx.moveTo(x + fx * u, top + 0.1 * u); ctx.lineTo(x + fx * u, top + h - 0.08 * u); } ctx.stroke(); // planks
+  rr(x + 0.02 * u, top - 0.05 * u, 0.96 * u, 0.13 * u, 0.06 * u); ctx.fillStyle = tint(col, 0.35); ctx.fill(); ctx.lineWidth = Math.max(2, 0.04 * u); ctx.strokeStyle = dark; ctx.stroke();
+  drawHole(t.w[k], x + 0.5 * u, L.holes[k].y + lift, L.rh, needsHint(t, k) && !t.f[k], now);
+}
+function drawEngine(L, off, now, tooting) {
+  const u = L.u, x = L.engineX + off, ty = L.trackY, red = "#ef5b5b", dred = "#a63d3d", gold = "#ffcf5a", lw = Math.max(2, 0.04 * u);
+  wheel(x + 0.22 * u, ty - 0.23 * u, 0.18 * u, off / (0.18 * u)); wheel(x + 0.58 * u, ty - 0.17 * u, 0.12 * u, off / (0.12 * u)); wheel(x + 0.8 * u, ty - 0.17 * u, 0.12 * u, off / (0.12 * u));
+  ctx.fillStyle = "#4a3b36"; rr(x, ty - 0.38 * u, 0.9 * u, 0.12 * u, 0.04 * u); ctx.fill();
+  ctx.fillStyle = gold; ctx.beginPath(); ctx.moveTo(x + 0.84 * u, ty - 0.3 * u); ctx.lineTo(x + 0.96 * u, ty - 0.07 * u); ctx.lineTo(x + 0.82 * u, ty - 0.07 * u); ctx.closePath(); ctx.fill(); // cow-catcher
+  ctx.fillStyle = "#4a3b36"; ctx.fillRect(x + 0.58 * u, ty - 1.08 * u, 0.13 * u, 0.32 * u); rr(x + 0.53 * u, ty - 1.18 * u, 0.23 * u, 0.12 * u, 0.04 * u); ctx.fill(); // chimney
+  rr(x + 0.32 * u, ty - 0.82 * u, 0.46 * u, 0.46 * u, 0.12 * u); ctx.fillStyle = red; ctx.fill(); ctx.lineWidth = lw; ctx.strokeStyle = dred; ctx.stroke(); // boiler
+  ctx.fillStyle = gold; ctx.fillRect(x + 0.48 * u, ty - 0.82 * u, 0.04 * u, 0.46 * u); ctx.beginPath(); ctx.arc(x + 0.42 * u, ty - 0.82 * u, 0.08 * u, Math.PI, TAU); ctx.fill();
+  rr(x + 0.02 * u, ty - 1.1 * u, 0.38 * u, 0.76 * u, 0.06 * u); ctx.fillStyle = red; ctx.fill(); ctx.stroke(); // cab
+  rr(x - 0.03 * u, ty - 1.18 * u, 0.48 * u, 0.11 * u, 0.05 * u); ctx.fillStyle = "#4a3b36"; ctx.fill();
+  rr(x + 0.08 * u, ty - 1.0 * u, 0.26 * u, 0.24 * u, 0.06 * u); ctx.fillStyle = "#c8ecff"; ctx.fill(); ctx.lineWidth = lw * 0.7; ctx.strokeStyle = dred; ctx.stroke();
+  const fx = x + 0.76 * u, fy = ty - 0.59 * u; // the friendly face on the front
+  ctx.fillStyle = "#59606e"; circle(fx, fy, 0.2 * u); ctx.fill(); ctx.fillStyle = "#f4f6fa"; circle(fx, fy, 0.16 * u); ctx.fill();
+  const [lx, ly] = lookFrom(fx, fy);
+  ctx.save(); ctx.translate(fx, fy); ctx.scale(0.16 * u, 0.16 * u); drawFace(0, 0.02, 1, tooting ? "lift" : "smile", lx, ly, (now % 5200) < 140 ? 0.15 : 1); ctx.restore();
+}
+function drawTrain(t, L, off, now) {
+  if (off > W + 10 || off < -(L.x0 + (L.n + ENGINE_U + 1) * L.u)) return;
+  for (let k = 0; k < t.w.length; k++) drawWagon(t, k, L, off, now);
+  drawEngine(L, off, now, view.partyAt && now - view.partyAt < CONFIG.tootMs || now - view.tootAt < 700);
+  const moving = !view.arrived || (view.partyAt && now - view.partyAt > CONFIG.tootMs);
+  if (moving && now - view.puffAt > 140) { view.puffAt = now; particles.push({ kind: "puff", x: L.engineX + off + 0.65 * L.u, y: L.trackY - 1.2 * L.u, vx: rnd(-20, 0), vy: rnd(-45, -30), life: 1.2, max: 1.2, size: 0.1 * L.u, grow: 0.22 * L.u, color: "#ffffff" }); }
+  if (moving && now - view.chuffAt > 300) { view.chuffAt = now; sfx("chuff"); }
+}
+function drawScene(L, now) {
+  const u = L.u, ty = L.trackY;
+  const sky = ctx.createLinearGradient(0, 0, 0, ty); sky.addColorStop(0, "#9fd8ff"); sky.addColorStop(1, "#e3f5ff"); ctx.fillStyle = sky; ctx.fillRect(0, 0, W, ty + 2);
+  const sx = W * 0.3, sy = L.top + Math.max(0.45 * u, ty * 0.18), sr = 0.32 * u; // a sleepy smiling sun
+  ctx.fillStyle = "#fff3b066"; circle(sx, sy, sr * 1.6); ctx.fill(); ctx.fillStyle = "#ffe17a"; circle(sx, sy, sr); ctx.fill();
+  ctx.save(); ctx.translate(sx, sy); ctx.scale(sr, sr); drawFace(0, 0.05, 0.9, "happy", 0, 0, 1); ctx.restore();
+  for (let c = 0; c < 4; c++) { // clouds drift slowly
+    const span = W + 3 * u, x = ((c * 0.29 * span + now * 0.008 * (1 + c * 0.3)) % span) - 1.5 * u, y = L.top + (0.2 + 0.55 * ((c * 0.37) % 1)) * Math.max(u, ty - 1.4 * u);
+    ctx.fillStyle = "#ffffffe6"; for (const [dx, dy, r] of [[0, 0, 0.32], [0.3, -0.12, 0.26], [0.55, 0.02, 0.22], [-0.28, 0.04, 0.2]]) { circle(x + dx * u, y + dy * u, r * u); ctx.fill(); }
+  }
+  const hill = (base, amp, f, ph, color) => { ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(0, ty); for (let x = 0; x <= W + 8; x += 8) ctx.lineTo(x, base - amp * (0.6 + 0.4 * Math.sin(x / (f * u) + ph))); ctx.lineTo(W, ty); ctx.closePath(); ctx.fill(); };
+  hill(ty - 0.75 * u, 0.55 * u, 1.7, 1, "#c6ecb3"); hill(ty - 0.3 * u, 0.4 * u, 1.1, 3, "#a8de92");
+  const bx = W * 0.62 - 0.85 * u, by = ty - 0.22 * u; // the little station
+  ctx.fillStyle = "#fff4da"; ctx.fillRect(bx, by - 1.05 * u, 1.7 * u, 1.05 * u);
+  ctx.fillStyle = "#e76f51"; ctx.beginPath(); ctx.moveTo(bx - 0.18 * u, by - 1.0 * u); ctx.lineTo(bx + 0.25 * u, by - 1.5 * u); ctx.lineTo(bx + 1.45 * u, by - 1.5 * u); ctx.lineTo(bx + 1.88 * u, by - 1.0 * u); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#fff"; circle(bx + 0.85 * u, by - 1.24 * u, 0.15 * u); ctx.fill(); ctx.strokeStyle = "#7a4a3a"; ctx.lineWidth = Math.max(1.5, 0.03 * u); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(bx + 0.85 * u, by - 1.24 * u); ctx.lineTo(bx + 0.85 * u, by - 1.34 * u); ctx.moveTo(bx + 0.85 * u, by - 1.24 * u); ctx.lineTo(bx + 0.93 * u, by - 1.24 * u); ctx.stroke();
+  ctx.fillStyle = "#9cd3f0"; for (const wx of [0.2, 1.2]) { rr(bx + wx * u, by - 0.82 * u, 0.3 * u, 0.3 * u, 0.05 * u); ctx.fill(); }
+  ctx.fillStyle = "#a8735a"; rr(bx + 0.68 * u, by - 0.7 * u, 0.34 * u, 0.7 * u, 0.08 * u); ctx.fill();
+  ctx.fillStyle = "#cfc6bd"; ctx.fillRect(0, by - 0.04 * u, W, 0.1 * u); // platform edge behind the train
+  const go = view.partyAt > 0, px = L.side + 0.3 * u, top = Math.max(L.top + 0.05 * u, ty - 1.95 * u); // the signal: red (top) to stop, green (bottom) to go
+  ctx.fillStyle = "#6c6f7d"; ctx.fillRect(px - 0.04 * u, top, 0.08 * u, ty - top);
+  rr(px - 0.14 * u, top, 0.28 * u, 0.5 * u, 0.08 * u); ctx.fillStyle = "#3d4150"; ctx.fill();
+  ctx.fillStyle = go ? "#6b3b3b" : "#ff5d5d"; circle(px, top + 0.13 * u, 0.08 * u); ctx.fill();
+  ctx.fillStyle = go ? "#6dff8a" : "#2e5a3a"; circle(px, top + 0.37 * u, 0.08 * u); ctx.fill();
+  const grass = ctx.createLinearGradient(0, ty, 0, H); grass.addColorStop(0, "#9be27f"); grass.addColorStop(1, "#78cc5f"); ctx.fillStyle = grass; ctx.fillRect(0, ty, W, H - ty);
+  const R = mulberry32(99); // flowers (always in the same places)
+  for (let k = 0; k < 26; k++) {
+    const fx = R() * W, fy = ty + 0.25 * u + R() * (H - ty - 0.3 * u), fr = Math.max(3, 0.05 * u), fc = PAINT[k % PAINT.length];
+    ctx.fillStyle = fc; for (let a = 0; a < 5; a++) { circle(fx + Math.cos(a * 1.26) * fr, fy + Math.sin(a * 1.26) * fr, fr * 0.75); ctx.fill(); }
+    ctx.fillStyle = "#fff6b0"; circle(fx, fy, fr * 0.6); ctx.fill();
+  }
+  ctx.fillStyle = "#dcc7a6"; rr(-4, ty - 0.03 * u, W + 8, 0.17 * u, 0.06 * u); ctx.fill(); // the track
+  ctx.fillStyle = "#9b6b47"; for (let x = -0.1 * u; x < W; x += 0.32 * u) { rr(x, ty - 0.01 * u, 0.18 * u, 0.09 * u, 0.02 * u); ctx.fill(); }
+  ctx.fillStyle = "#8d95a8"; ctx.fillRect(0, ty - 0.06 * u, W, 0.05 * u); ctx.fillStyle = "#cfd5e0"; ctx.fillRect(0, ty - 0.06 * u, W, 0.015 * u);
+}
+/** An animal buddy's head: a person's finger, or a helper. */
+function drawAnimal(b, x, y, r, alpha) {
+  const { animal, color } = BUDDIES[b] || BUDDIES[0], dark = shade(color, 0.6), ink = "#3a2418", [lx, ly] = lookFrom(x, y);
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x, y); ctx.scale(r, r); ctx.lineWidth = 0.1; ctx.strokeStyle = dark; ctx.lineJoin = "round";
+  const blob = (fn, fill) => { ctx.beginPath(); fn(); ctx.fillStyle = fill; ctx.fill(); ctx.stroke(); };
+  for (const sx of [-1, 1]) { // ears
+    if (animal === "fox" || animal === "cat" || animal === "pig") { const h = animal === "pig" ? 0.75 : 1.12; blob(() => { ctx.moveTo(sx * 0.82, -0.3); ctx.lineTo(sx * 0.58, -h); ctx.lineTo(sx * 0.12, -0.78); ctx.closePath(); }, color); }
+    if (animal === "bunny") { blob(() => ctx.ellipse(sx * 0.36, -1.05, 0.2, 0.58, sx * 0.15, 0, TAU), color); ctx.fillStyle = "#ffc2d1"; ctx.beginPath(); ctx.ellipse(sx * 0.36, -1.02, 0.09, 0.38, sx * 0.15, 0, TAU); ctx.fill(); }
+    if (animal === "bear" || animal === "mouse") { const er = animal === "mouse" ? 0.46 : 0.3; blob(() => ctx.arc(sx * 0.66, -0.66, er, 0, TAU), color); ctx.fillStyle = "#ffc2d1"; circle(sx * 0.66, -0.66, er * 0.5); ctx.fill(); }
+    if (animal === "frog") blob(() => ctx.arc(sx * 0.42, -0.72, 0.34, 0, TAU), color);
+  }
+  blob(() => ctx.arc(0, 0, 1, 0, TAU), color);
+  if (animal === "fox") { ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.ellipse(0, 0.42, 0.56, 0.38, 0, 0, TAU); ctx.fill(); }
+  if (animal === "duck") { ctx.fillStyle = color; ctx.beginPath(); ctx.ellipse(0.1, -1.0, 0.1, 0.22, 0.5, 0, TAU); ctx.fill(); }
+  const ey = animal === "frog" ? -0.72 : -0.12, ex = animal === "frog" ? 0.42 : 0.36;
+  for (const sx of [-1, 1]) { ctx.fillStyle = "#fff"; circle(sx * ex, ey, 0.21); ctx.fill(); ctx.fillStyle = ink; circle(sx * ex + lx * 0.08, ey + ly * 0.08, 0.11); ctx.fill(); ctx.fillStyle = "#ff7f9a66"; circle(sx * 0.6, 0.28, 0.14); ctx.fill(); }
+  if (animal === "duck") { ctx.fillStyle = "#ff9f43"; ctx.beginPath(); ctx.ellipse(0, 0.3, 0.4, 0.17, 0, 0, TAU); ctx.fill(); ctx.strokeStyle = "#c56a1e"; ctx.lineWidth = 0.06; ctx.stroke(); }
+  else if (animal === "pig") { ctx.fillStyle = "#ff86b4"; ctx.beginPath(); ctx.ellipse(0, 0.3, 0.3, 0.2, 0, 0, TAU); ctx.fill(); ctx.fillStyle = ink; circle(-0.1, 0.3, 0.05); ctx.fill(); circle(0.1, 0.3, 0.05); ctx.fill(); }
+  else if (animal !== "frog") { ctx.fillStyle = ink; ctx.beginPath(); ctx.ellipse(0, 0.2, 0.12, 0.09, 0, 0, TAU); ctx.fill(); }
+  ctx.strokeStyle = ink; ctx.lineWidth = 0.07; ctx.lineCap = "round"; ctx.beginPath();
+  if (animal === "frog") ctx.arc(0, 0.05, 0.5, 0.45, Math.PI - 0.45); else if (animal !== "duck") ctx.arc(0, 0.32, 0.2, 0.3, Math.PI - 0.3);
+  ctx.stroke(); ctx.restore();
+}
+/** The teaching hand: a drag from a shape that fits to its wagon, over and over. */
+function drawHint(t, L, now) {
+  const i = t.s.findIndex((_, j) => wagonFor(t, j) >= 0 && placedIn(t, j) < 0 && !t.h[j] && !me.pend.has(j));
+  if (i < 0) return;
+  if (view.hintFrom < 0) view.hintFrom = now;
+  const k = wagonFor(t, i), a = L.rest[i], b = L.holes[k], p = ((now - view.hintFrom) % 2800) / 2800;
+  const m = ease(clamp((p - 0.25) / 0.5, 0, 1)), x = a.x + (b.x - a.x) * m, y = a.y + (b.y - a.y) * m - Math.sin(Math.PI * m) * 0.6 * L.u;
+  const alpha = p < 0.12 ? p / 0.12 : p > 0.86 ? (1 - p) / 0.14 : 1, press = p > 0.15 && p < 0.8 ? 0.9 : 1;
+  if (m > 0 && m < 1) { ctx.globalAlpha = 0.55 * alpha; drawShape(t.s[i][0], shapeColour(t, i), x, y, L.rs * (1 - 0.35 * m), 0, "lift", false, now, i); ctx.globalAlpha = 1; }
+  if (press < 1) { ctx.strokeStyle = `rgba(255,255,255,${0.7 * alpha})`; ctx.lineWidth = 3; circle(x, y, 0.22 * L.u * (1.2 + 0.3 * Math.sin(now / 90))); ctx.stroke(); }
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x, y); ctx.rotate(-0.35); const s = Math.max(34, 0.75 * L.u) * press; ctx.scale(s, s);
+  ctx.fillStyle = "#ffe0c4"; ctx.strokeStyle = "#b9805f"; ctx.lineWidth = 0.07; ctx.lineJoin = "round";
+  rr(-0.22, 0.5, 0.82, 0.78, 0.3); ctx.fill(); ctx.stroke(); // palm
+  ctx.beginPath(); ctx.ellipse(-0.24, 0.82, 0.15, 0.3, -0.5, 0, TAU); ctx.fill(); ctx.stroke(); // thumb
+  rr(-0.15, 0, 0.3, 0.9, 0.15); ctx.fill(); ctx.stroke(); // pointing finger, its tip on the spot
+  ctx.restore();
+}
+/** back = smoke (behind shapes and buddies); otherwise sparkles, hearts and confetti (in front). */
+function drawParticles(dt, back) {
+  for (let k = particles.length - 1; k >= 0; k--) {
+    const p = particles[k];
+    if ((p.kind === "puff" || p.kind === "ring") !== back) continue;
+    if (p.wait > 0) { p.wait -= dt; continue; }
+    p.life -= dt; if (p.life <= 0) { particles.splice(k, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; if (p.kind === "spark") p.vy += 260 * dt; if (p.kind === "conf") p.x += Math.sin(p.life * 3 + k) * 20 * dt;
+    const age = p.max - p.life, a = Math.min(1, age / 0.12, p.life / 0.4); // fade in and out: nothing flashes
+    ctx.globalAlpha = a;
+    if (p.kind === "spark") { ctx.fillStyle = p.color; circle(p.x, p.y, p.size); ctx.fill(); }
+    else if (p.kind === "conf") { ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.life * p.spin); ctx.fillStyle = p.color; ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2); ctx.restore(); }
+    else if (p.kind === "heart") { ctx.save(); ctx.translate(p.x, p.y); ctx.scale(p.size, p.size); ctx.fillStyle = p.color; ctx.fill(shapePath(CONFIG.shapes.indexOf("heart"))); ctx.restore(); }
+    else if (p.kind === "ring") { ctx.strokeStyle = "#ffffffd0"; ctx.lineWidth = Math.max(3, p.size * 0.5); circle(p.x, p.y, p.size + p.grow * age); ctx.stroke(); }
+    else if (p.kind === "puff") { ctx.globalAlpha = a * 0.6; ctx.fillStyle = p.color; circle(p.x, p.y, p.size + p.grow * age); ctx.fill(); }
+  }
+  ctx.globalAlpha = 1;
+}
+function draw(t, dt, now) {
+  const L = layout(t);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawScene(L, now);
+  if (!t) return;
+  const off = trainOffset(L, now);
+  updateBots(L, dt, now); updateFingers(t, L, dt, now); updateShapes(t, L, off, dt, now);
+  drawTrain(t, L, off, now);
+  drawParticles(dt, true);
+  const order = t.s.map((_, i) => i), rank = { hole: 0, rest: 1, other: 2, me: 3 };
+  order.sort((a, b) => rank[view.shapes[a].mode] - rank[view.shapes[b].mode]);
+  for (const i of order) { // shapes: in wagons, at rest, in someone's hand, in mine
+    const v = view.shapes[i], mode = v.mode, sc = mode === "rest" ? popScale(i, now) : 1;
+    if (mode === "rest" && sc > 0) { ctx.fillStyle = "#00000022"; ctx.beginPath(); ctx.ellipse(v.x, v.y + v.r * 0.95, v.r * 0.8 * sc, v.r * 0.22 * sc, 0, 0, TAU); ctx.fill(); }
+    const wob = Math.sin((now - v.wob) / 45) * 0.35 * clamp(1 - (now - v.wob) / 600, 0, 1), botWob = mode === "other" && curBots.some((b) => b.i === t.h[i] && b.o) ? Math.sin(now / 55) * 0.3 : 0;
+    drawShape(t.s[i][0], shapeColour(t, i), v.x, v.y, v.r * sc, v.rot + wob + botWob, mode === "hole" ? "happy" : mode === "rest" ? "smile" : "lift", mode === "hole" && view.partyAt > 0, now, i);
+  }
+  const hopping = (j) => view.partyAt ? Math.abs(Math.sin((now - view.partyAt) / 170 + j)) * 0.28 * L.u : now - view.cheerAt < 1100 ? Math.abs(Math.sin((now - view.cheerAt) / 140)) * 0.3 * L.u * (1 - (now - view.cheerAt) / 1100) : 0;
+  curBots.forEach((b, j) => { // buddies: on a job, a paw on the spot and the head beside it, so the shape stays in view
+    const busy = b.h >= 0 || b.m, want = busy ? [0.42, -0.4] : [0, 0]; let o = headOff.get(b.i); if (!o) { o = want.slice(); headOff.set(b.i, o); }
+    o[0] += (want[0] - o[0]) * Math.min(1, dt * 8); o[1] += (want[1] - o[1]) * Math.min(1, dt * 8);
+    if (busy && b.h < 0) { const c = BUDDIES[b.a]?.color || "#fff"; ctx.fillStyle = c; circle(b.x, b.y, Math.max(7, 0.09 * L.u)); ctx.fill(); ctx.strokeStyle = shade(c, 0.6); ctx.lineWidth = 2; ctx.stroke(); }
+    drawAnimal(b.a, b.x + o[0] * L.u, b.y + o[1] * L.u - hopping(j), Math.max(20, 0.34 * L.u), 1);
+  });
+  for (const f of curFingers) { // other people's fingers
+    ctx.globalAlpha = f.a * 0.9; ctx.fillStyle = "#ffffff"; circle(f.x, f.y, 7); ctx.fill(); ctx.fillStyle = BUDDIES[f.b]?.color || "#fff"; circle(f.x, f.y, 4.5); ctx.fill(); ctx.globalAlpha = 1;
+    drawAnimal(f.b, f.x + 0.3 * L.u, f.y - 0.42 * L.u, Math.max(18, 0.28 * L.u), f.a);
+  }
+  drawParticles(dt, false);
+  if (!ATTRACT && t.ph === "play" && view.arrived && pointers.size === 0 && (!me.touched || now - me.inputAt > CONFIG.idleHintMs)) drawHint(t, L, now); else view.hintFrom = -1;
+}
+function hud() {
+  const n = livePlayers().length;
+  $("net").textContent = ATTRACT ? "" : net.offline ? "Offline: playing with bots" : dropped ? "Reconnecting…" : `Online · ${n} player${n === 1 ? "" : "s"}${isHost() ? " · you run the buddies" : ""}`;
+}
+
+// ── INPUT ───────────────────────────────────────────────────────────────────────────
+// Every finger works on its own (tracked by pointerId): two fingers drag two shapes; a palm is fine.
+function touchNothing(p, now) { // every touch answers: a sparkle and a soft note (the engine toots)
+  const t = train(), L = layout(t), off = t ? trainOffset(L, now) : 0;
+  burst(p.x, p.y, 7, ["#ffffff", "#fff3a8", "#ffd1e8"]);
+  if (t && p.x > L.engineX + off && p.x < L.engineX + off + ENGINE_U * L.u && p.y > L.trackY - 1.25 * L.u && p.y < L.trackY && now - view.tootAt > 900) {
+    view.tootAt = now; sfx("toot");
+    particles.push({ kind: "ring", x: L.engineX + off + 0.66 * L.u, y: L.trackY - 1.2 * L.u, vx: 0, vy: -30, life: 1.2, max: 1.2, size: 0.1 * L.u, grow: 0.4 * L.u, color: "#fff" });
+  } else sfx("tick");
+}
+cv.addEventListener("pointerdown", (e) => {
+  e.preventDefault(); wakeAudio();
+  const now = performance.now(); me.inputAt = now; me.touched = true;
+  if (e.pointerType === "mouse" && e.button !== 0) return; // right/middle click: nothing
+  try { cv.setPointerCapture(e.pointerId); } catch {}
+  const p = { x: e.clientX, y: e.clientY, drag: -1, ox: 0, oy: 0, at: now, ok: false };
+  pointers.set(e.pointerId, p);
+  if (!grabAt(p, now)) touchNothing(p, now);
+});
+cv.addEventListener("pointermove", (e) => {
+  const p = pointers.get(e.pointerId), now = performance.now();
+  if (p) { p.x = clamp(e.clientX, 0, W); p.y = clamp(e.clientY, 0, H); me.inputAt = now; }
+  if (e.pointerType === "mouse") me.hover = { x: e.clientX, y: e.clientY, at: now };
+});
+function letGo(e, cancel) {
+  const p = pointers.get(e.pointerId); if (!p) return;
+  pointers.delete(e.pointerId);
+  const off = e.clientX < 0 || e.clientY < 0 || e.clientX > W || e.clientY > H; // let go off the screen: it goes home
+  if (p.drag >= 0) dropFrom(p, cancel || off, performance.now());
+}
+cv.addEventListener("pointerup", (e) => letGo(e, false));
+cv.addEventListener("pointercancel", (e) => letGo(e, true));
+cv.addEventListener("lostpointercapture", (e) => letGo(e, true));
+addEventListener("blur", () => { for (const [id, p] of [...pointers]) { pointers.delete(id); if (p.drag >= 0) dropFrom(p, true, performance.now()); } }); // switching away mid-drag: shapes go home
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+$("mute").addEventListener("click", (e) => { e.preventDefault(); wakeAudio(); setMute(!muted); $("mute").blur(); });
+
+// ── MAIN LOOP ───────────────────────────────────────────────────────────────────────
+let last = performance.now(), lastHb = 0, lastHud = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const realNow = performance.now(); // timed on the real clock: after a long freeze the rAF time can be from before the wake
+  if (lastFrameAt && realNow - lastFrameAt > 1000) { wakeHold = realNow + 700; host.wasHost = false; host.t = null; } // woke from a freeze or a background tab: let the newer state arrive, then adopt it like a new host
+  lastFrameAt = realNow;
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000)); last = now; // the first frame can be timed before load: never negative
+  if (!net) { draw(null, dt, realNow); return; } // still connecting: the scene, no train yet
+  if (now - lastHb > 1000) { lastHb = now; net.me.set("hb", Date.now()); fixBuddy(); }
+  if (isHost()) hostTick(dt, realNow); else host.wasHost = false;
+  const t = train();
+  if (t) { syncView(t, realNow); myTick(t, realNow); }
+  draw(t, dt, realNow);
+  if (now - lastHud > 250) { lastHud = now; hud(); }
+}
+
+(async function start() {
+  setMute(muted);
+  if (ATTRACT) { $("mute").style.display = "none"; $("net").style.display = "none"; }
+  requestAnimationFrame(frame); // the scene shows while we connect
+  const room = await connect();
+  room.onState((st) => { S = st; });
+  room.on("grab", (msg, from) => { if (isHost()) applyGrab(from, msg); });
+  room.on("drop", (msg, from) => { if (isHost()) applyDrop(from, msg); });
+  room.onDisconnect(() => { dropped = true; $("net").textContent = "Reconnecting…"; });
+  room.onReconnect(() => { dropped = false; });
+  net = room;
+  const taken = takenBuddies(); me.a = BUDDIES.findIndex((_, k) => !taken.has(k)); if (me.a < 0) me.a = Math.floor(Math.random() * BUDDIES.length);
+  net.me.set({ a: me.a, hb: Date.now() });
+})();
+</script>
+</body>
+</html>
